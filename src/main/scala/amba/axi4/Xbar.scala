@@ -85,7 +85,11 @@ class AXI4Xbar(
     // Transform input bundles
     val in = Wire(Vec(io_in.size, new AXI4Bundle(wide_bundle)))
     for (i <- 0 until in.size) {
-      in(i).squeezeAll :<>= io_in(i).squeezeAll
+      // A wide internal BundleMap is the union of all edge fields. Optional
+      // fields absent from one master need their declared default, not an
+      // unconnected wire; matching fields must still propagate normally.
+      BundleMap.waiveAndSetAlignedDefaults(in(i)).squeezeAll :<>=
+        BundleMap.waiveAndSetFlippedDefaults(io_in(i)).squeezeAll
 
       // Handle size = 1 gracefully (Chisel3 empty range is broken)
       def trim(id: UInt, size: Int) = if (size <= 1) 0.U else id(log2Ceil(size)-1, 0)
@@ -168,7 +172,10 @@ class AXI4Xbar(
     // Transform output bundles
     val out = Wire(Vec(io_out.size, new AXI4Bundle(wide_bundle)))
     for (i <- 0 until out.size) {
-      io_out(i).squeezeAll :<>= out(i).squeezeAll
+      // A target may not request every optional field carried by the union.
+      // The reverse response/echo maps require the same defaulting discipline.
+      BundleMap.waiveAndSetAlignedDefaults(io_out(i)).squeezeAll :<>=
+        BundleMap.waiveAndSetFlippedDefaults(out(i)).squeezeAll
 
       if (io_in.size > 1) {
         // Block AW if we cannot record the W source
