@@ -5,10 +5,13 @@ package freechips.rocketchip.diplomacy
 import chisel3._
 import chisel3.{Module, RawModule, Reset, withClockAndReset}
 import chisel3.experimental.{CloneModuleAsRecord, SourceInfo, UnlocatableSourceInfo}
+import chisel3.experimental.cacheable.{CacheableKey, CacheableModule}
+import CacheableModule.{ElaborationPhase, Defining, Instancing}
 import org.chipsalliance.cde.config.Parameters
 
 import scala.collection.immutable.{SeqMap, SortedMap}
 import scala.util.matching._
+import scala.reflect.{ClassTag, classTag}
 
 /** While the [[freechips.rocketchip.diplomacy]] package allows fairly abstract parameter negotiation while constructing a DAG,
   * [[LazyModule]] builds on top of the DAG annotated with the negotiated parameters and leverage's Scala's lazy evaluation property to split Chisel module generation into two phases:
@@ -102,14 +105,53 @@ abstract class LazyModule()(implicit val p: Parameters) {
     */
   def module: LazyModuleImpLike
 
+  trait CacheableEvidence {
+    type T <: LazyModuleImpLike with CacheableModule
+    def classTag: ClassTag[T]
+    def evidence: CacheableKey[T]
+    def fresh:    ElaborationPhase => T
+  }
+
+  object CacheableEvidence {
+    def apply[M <: LazyModuleImpLike with CacheableModule](
+        classTagArg: ClassTag[M],
+        evidenceArg: CacheableKey[M],
+        freshArg:    ElaborationPhase => M
+    ): CacheableEvidence = new CacheableEvidence {
+      type T = M
+      val classTag = classTagArg
+      val evidence = evidenceArg
+      val fresh    = freshArg
+    }
+  }
+
+  val isCacheable: Option[CacheableEvidence] = None
+  var moduleCache: Option[LazyModuleImpLike] = None
+
+  /** Whether this LazyModule's instance was elaborated, either in full or as a stub of a cached
+    * definition.
+    *
+    * A [[CacheableLazyModule]] elaborates its definition once, so the children of every other
+    * instance of that definition are never instantiated. Walks that run after elaboration must not
+    * force those children's modules into existence, so they descend only into elaborated subtrees.
+    */
+  private[diplomacy] var wasElaborated: Boolean = false
+
   /** Recursively traverse all child LazyModules and Nodes of this LazyModule
     * to construct the set of empty [[Dangle]]'s that are this module's top-level IO
     * This is effectively doing the same thing as [[LazyModuleImp.instantiate]], but
     * without constructing any [[Module]]'s
+    *
+    * @param requireClones when true (the default), every child must be a clone, as required by
+    *                     [[Clone]]. A cacheable [[LazyModule]] instance also needs this structure,
+    *                     but its children are ordinary (never instantiated) LazyModules, so it
+    *                     passes false.
     */
-  protected[diplomacy] def cloneDangles(): List[Dangle] = {
-    children.foreach(c => require(c.cloneProto.isDefined, s"${c.info}, ${c.parent.get.info}"))
-    val childDangles = children.reverse.flatMap { c => c.cloneDangles() }
+  protected[diplomacy] def cloneDangles(requireClones: Boolean = true): List[Dangle] = {
+    if (requireClones) {
+      children.foreach(c => require(c.cloneProto.isDefined, s"${c.info}, ${c.parent.get.info}"))
+    }
+    val childDangles = children.reverse.flatMap { c => c.cloneDangles(requireClones) }
     val nodeDangles = nodes.reverse.flatMap(n => n.cloneDangles())
     val allDangles = nodeDangles ++ childDangles
     val pairing = SortedMap(allDangles.groupBy(_.source).toSeq: _*)
@@ -184,7 +226,7 @@ abstract class LazyModule()(implicit val p: Parameters) {
       buf ++= s"""$pad      <data key=\"d\">${n.formatNode}, \n${n.nodedebugstring}</data>\n"""
       buf ++= s"""$pad    </node>\n"""
     }
-    children.filter(!_.omitGraphML).foreach(_.nodesGraphML(buf, pad + "    "))
+    children.filter(c => !c.omitGraphML && c.wasElaborated).foreach(_.nodesGraphML(buf, pad + "    "))
     buf ++= s"""$pad  </graph>\n"""
     buf ++= s"""$pad</node>\n"""
   }
@@ -218,7 +260,7 @@ abstract class LazyModule()(implicit val p: Parameters) {
         buf ++= s"""</y:PolyLineEdge></data></edge>\n"""
       }
     }
-    children.filter(!_.omitGraphML).foreach { c => c.edgesGraphML(buf, pad) }
+    children.filter(c => !c.omitGraphML && c.wasElaborated).foreach { c => c.edgesGraphML(buf, pad) }
   }
 
   /** Call function on all of this [[LazyModule]]'s [[children]].
@@ -300,14 +342,55 @@ sealed trait LazyModuleImpLike extends RawModule {
   /** [[Parameters]] for chisel [[Module]]s. */
   implicit val p: Parameters = wrapper.p
 
-  /** instantiate this [[LazyModule]],
-    * return [[AutoBundle]] and a unconnected [[Dangle]]s from this module and submodules. */
-  protected[diplomacy] def instantiate(): (AutoBundle, List[Dangle]) = {
+  /** Instantiate this [[LazyModule]],
+    * return [[AutoBundle]] and a unconnected [[Dangle]]s from this module and submodules.
+    *
+    * A cacheable [[LazyModule]] is elaborated twice by [[CacheableModule]]: once to build the
+    * module definition ([[CacheableModule.Defining]]) and once to build the instance stub that the
+    * parent connects to ([[CacheableModule.Instancing]]). Only the definition carries hardware, so
+    * the instance pass must not create children or nodes; it mirrors the definition's ports.
+    */
+  protected[diplomacy] def instantiate(phase: ElaborationPhase): (AutoBundle, List[Dangle]) = {
+    wrapper.wasElaborated = true
+    phase match {
+      // The definition was built as a `T <: LazyModuleImpLike`, so this cast is safe.
+      case Instancing(definition) =>
+        instantiateStub(definition.asInstanceOf[LazyModuleImpLike])
+      case Defining =>
+        instantiateFull()
+    }
+  }
+
+  /** Instance elaboration of a cacheable [[LazyModule]]: mirror the definition's [[auto]] port and
+    * rebuild its dangles against that port. [[CacheableModule]] discards the stub's body, so only
+    * the ports matter.
+    *
+    * The dangles must be recomputed from this instance's own nodes rather than reused from the
+    * definition: every instance of a cached definition shares the definition's node identities, so
+    * reusing `defn.dangles` would make all instances report the same [[Dangle.source]] and the
+    * parent would fail to pair each instance with its own counterpart.
+    */
+  private def instantiateStub(defn: LazyModuleImpLike): (AutoBundle, List[Dangle]) = {
+    val auto = IO(chiselTypeOf(defn.auto))
+    val rawDangles = wrapper.cloneDangles(requireClones = false)
+    require(
+      rawDangles.size == auto.elements.size,
+      s"${wrapper.name}: ${rawDangles.size} instance dangles do not match ${auto.elements.size} definition ports"
+    )
+    val dangles = (rawDangles zip auto.elements).map { case (d, (_, io)) =>
+      d.copy(dataOpt = Some(io))
+    }.toList
+    (auto, dangles)
+  }
+
+  /** Definition elaboration of this [[LazyModule]]: build children/nodes and punch [[auto]]. */
+  private def instantiateFull(): (AutoBundle, List[Dangle]) = {
     // 1. It will recursively append [[wrapper.children]] into [[chisel3.internal.Builder]],
     // 2. return [[Dangle]]s from each module.
     val childDangles = wrapper.children.reverse.flatMap { c =>
       implicit val sourceInfo: SourceInfo = c.info
       c.cloneProto.map { cp =>
+        c.wasElaborated = true
         // If the child is a clone, then recursively set cloneProto of its children as well
         def assignCloneProtos(bases: Seq[LazyModule], clones: Seq[LazyModule]): Unit = {
           require(bases.size == clones.size)
@@ -331,7 +414,15 @@ sealed trait LazyModuleImpLike extends RawModule {
         dangles
       } .getOrElse {
         // For non-clones, instantiate the child module
-        val mod = Module(c.module)
+        val mod = c.isCacheable match {
+          case Some(ev) =>
+            require(c.moduleCache.isEmpty)
+            val m = CacheableModule[ev.T](ev.fresh)(ev.classTag, ev.evidence, sourceInfo)
+            c.moduleCache = Some(m)
+            m
+          case None =>
+            Module(c.module)
+        }
         mod.dangles
       }
     }
@@ -390,16 +481,22 @@ sealed trait LazyModuleImpLike extends RawModule {
   *
   * @param wrapper the [[LazyModule]] from which the `.module` call is being made.
   */
-class LazyModuleImp(val wrapper: LazyModule) extends Module with LazyModuleImpLike {
+class LazyModuleImp(
+  val wrapper: LazyModule,
+  phase:       ElaborationPhase = Defining
+) extends Module with LazyModuleImpLike {
   /** Instantiate hardware of this `Module`. */
-  val (auto, dangles) = instantiate()
+  val (auto, dangles) = instantiate(phase)
 }
 
 /** Actual description of a [[RawModule]] which can be instantiated by a call to [[LazyModule.module]].
   *
   * @param wrapper the [[LazyModule]] from which the `.module` call is being made.
   */
-class LazyRawModuleImp(val wrapper: LazyModule) extends RawModule with LazyModuleImpLike {
+class LazyRawModuleImp(
+  val wrapper: LazyModule,
+  phase:       ElaborationPhase = Defining
+) extends RawModule with LazyModuleImpLike {
   // These wires are the default clock+reset for all LazyModule children.
   // It is recommended to drive these even if you manually drive the [[clock]] and [[reset]] of all of the
   // [[LazyRawModuleImp]] children.
@@ -412,7 +509,7 @@ class LazyRawModuleImp(val wrapper: LazyModule) extends RawModule with LazyModul
   childClock := false.B.asClock
   childReset := chisel3.DontCare
   val (auto, dangles) = withClockAndReset(childClock, childReset) {
-    instantiate()
+    instantiate(phase)
   }
 }
 
@@ -422,6 +519,25 @@ class LazyRawModuleImp(val wrapper: LazyModule) extends RawModule with LazyModul
   */
 class SimpleLazyModule(implicit p: Parameters) extends LazyModule {
   lazy val module = new LazyModuleImp(this)
+}
+
+abstract class CacheableModuleImp(
+  wrapper: LazyModule,
+  phase: ElaborationPhase = Defining
+) extends LazyModuleImp(wrapper, phase) with CacheableModule
+
+trait CacheableLazyModule extends LazyModule {
+  type Imp <: CacheableModuleImp
+  protected def cacheableTag: ClassTag[Imp]
+  protected def cacheableKey: CacheableKey[Imp] = new CacheableKey[Imp] {}
+
+  protected def genImp(): Imp =
+    throw new NotImplementedError("Must override either genImp() or genImp(phase)!")
+  protected def genImp(phase: ElaborationPhase): Imp = genImp()
+
+  final override def module: Imp = moduleCache.getOrElse(genImp(Defining)).asInstanceOf[Imp]
+  final override val isCacheable: Option[CacheableEvidence] =
+    Some(CacheableEvidence[Imp](cacheableTag, cacheableKey, genImp))
 }
 
 /** Allows dynamic creation of [[Module]] hierarchy and "shoving" logic into a [[LazyModule]]. */
